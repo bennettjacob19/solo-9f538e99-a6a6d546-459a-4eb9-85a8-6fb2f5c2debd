@@ -29,6 +29,13 @@ _NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 
 store = K8sStore(settings.API_DB)
 
+# 演练核对开关：置 True 后，409 只回标准 K8s Status（不含 details 归属证据），
+# 用于实测控制器“证据不足 -> 待核查 -> 下轮只查证不创建”的恢复路径。
+sparse_409_mode: dict[str, bool] = {"on": False}
+# 演练核对开关：置 True 后，Job 列表（labelSelector 查询）返回空，但按名 GET
+# 与创建判重仍看到真实数据，用于制造“查询为空 -> 创建瞬间撞 409”的竞态现场。
+hide_from_list_mode: dict[str, bool] = {"on": False}
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -108,12 +115,50 @@ def sim_requests() -> dict[str, Any]:
 @app.post("/sim/reset", tags=["演练核对"])
 def sim_reset() -> dict[str, Any]:
     store.reset()
+    sparse_409_mode["on"] = False
+    hide_from_list_mode["on"] = False
     store.log_request("POST", "/sim/reset", 200, "all jobs and request logs cleared")
     return {"reset": True, "jobs_count": store.count()}
 
 
+@app.post("/sim/sparse-409", tags=["演练核对"])
+def set_sparse_409(enabled: bool = True) -> dict[str, Any]:
+    """开关：on=True 时 409 仅返回标准 K8s Status，不带归属 details（演练用）。"""
+    sparse_409_mode["on"] = bool(enabled)
+    store.log_request("POST", "/sim/sparse-409", 200, f"sparse_409={sparse_409_mode['on']}")
+    return {"sparse_409": sparse_409_mode["on"]}
+
+
+@app.get("/sim/sparse-409", tags=["演练核对"])
+def get_sparse_409() -> dict[str, Any]:
+    return {"sparse_409": sparse_409_mode["on"]}
+
+
+@app.post("/sim/hide-from-list", tags=["演练核对"])
+def set_hide_from_list(enabled: bool = True) -> dict[str, Any]:
+    """开关：on=True 时 Job 列表查询返回空（制造查空->创建撞 409 的竞态，演练用）。"""
+    hide_from_list_mode["on"] = bool(enabled)
+    store.log_request(
+        "POST", "/sim/hide-from-list", 200, f"hide_from_list={hide_from_list_mode['on']}"
+    )
+    return {"hide_from_list": hide_from_list_mode["on"]}
+
+
+@app.get("/sim/hide-from-list", tags=["演练核对"])
+def get_hide_from_list() -> dict[str, Any]:
+    return {"hide_from_list": hide_from_list_mode["on"]}
+
+
 @app.get("/apis/batch/v1/namespaces/{namespace}/jobs", tags=["K8s API"])
 def list_jobs(namespace: str, labelSelector: str | None = None) -> dict[str, Any]:
+    if hide_from_list_mode["on"]:
+        # 演练用竞态开关：列表暂时为空；按名 GET 与 POST 判重仍见真实数据
+        return {
+            "apiVersion": "batch/v1",
+            "kind": "JobList",
+            "metadata": {"resourceVersion": "1"},
+            "items": [],
+        }
     items = store.list_jobs(namespace=namespace, label_selector=labelSelector)
     return {
         "apiVersion": "batch/v1",
@@ -148,9 +193,36 @@ async def create_job(namespace: str, request: Request) -> JSONResponse:
     try:
         job = store.insert_job(body)
     except JobAlreadyExists as exc:
-        return _k8s_error(
-            409, "AlreadyExists",
-            f"Job {exc.name} 已存在（slot={exc.slot_uid}）；每个计划点最多一个 Job",
+        if sparse_409_mode["on"]:
+            # 标准 K8s 风格：仅 reason/message，不含占用者 details，
+            # 控制器拿不到足够凭据时必须转“待核查”，不能直接记建成。
+            return _k8s_error(
+                409, "AlreadyExists",
+                f"jobs.batch {exc.name!r} already exists",
+            )
+        # 409 里带上占用者的 name / slot_uid / namespace，控制器据此判断
+        # 这个 Job 到底属不属于当前计划点，而不是把任何 409 都当“建成”。
+        return JSONResponse(
+            status_code=409,
+            content={
+                "kind": "Status",
+                "apiVersion": "v1",
+                "metadata": {},
+                "status": "Failure",
+                "reason": "AlreadyExists",
+                "message": (
+                    f"jobs.batch {exc.name!r} already exists in namespace {exc.namespace!r} "
+                    f"(existing slot-uid={exc.slot_uid})"
+                ),
+                "code": 409,
+                "details": {
+                    "kind": "Job",
+                    "name": exc.name,
+                    "namespace": exc.namespace,
+                    "conflict_kind": exc.conflict_kind,
+                    "existing_slot_uid": exc.slot_uid,
+                },
+            },
         )
     except ValueError as exc:
         return _k8s_error(422, "Invalid", str(exc))
@@ -160,7 +232,7 @@ async def create_job(namespace: str, request: Request) -> JSONResponse:
 
 @app.get("/apis/batch/v1/namespaces/{namespace}/jobs/{name}", tags=["K8s API"])
 def get_job(namespace: str, name: str) -> JSONResponse:
-    job = store.get_job(name)
-    if job is None or job.get("metadata", {}).get("namespace") != namespace:
+    job = store.get_job(name, namespace)
+    if job is None:
         return _k8s_error(404, "NotFound", f"Job {name} not found in namespace {namespace}")
     return JSONResponse(status_code=200, content=job)

@@ -23,6 +23,10 @@
   S4 创建请求未落库即断开 -> 真实重启控制器 -> 查询为空 -> 补跑成功且不重复；
   S5 建成后丢回执 -> 真实重启控制器 -> 查询对账发现已建 Job -> 不再创建；
   S6 多日 4 个计划点 + 每轮额度 3 的多次截断续跑；
+  S7 跨命名空间同名 Job 不报假冲突；本命名空间名字被别的计划点占用 ->
+     conflict_name_taken（显示实际占用名），其他计划点照剩余额度补跑；
+  S8 稀疏 409（无归属证据）-> verification_pending -> 下轮只查证不创建、
+     查证计额度、过了补跑时限仍核实冲突；409 恰耗尽额度且证据充分当轮定案；
   另校验 /docs 与 /openapi.json 可访问。
 """
 
@@ -206,6 +210,42 @@ class Stack:
         r = httpx.get(f"{self.api_base}/sim/requests", timeout=10)
         r.raise_for_status()
         return r.json()["items"]
+
+    def api_seed_job(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        """直接向模拟 API 落一个 Job（演练核对用，绕过控制器）。"""
+        if not self.api_base:
+            raise RuntimeError("需要 api_base 才能预置 Job")
+        ns = manifest["metadata"]["namespace"]
+        r = httpx.post(
+            f"{self.api_base}/apis/batch/v1/namespaces/{ns}/jobs",
+            json=manifest, timeout=10,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    def api_set_sparse_409(self, enabled: bool) -> None:
+        if not self.api_base:
+            raise RuntimeError("需要 api_base 才能切换稀疏 409")
+        r = httpx.post(
+            f"{self.api_base}/sim/sparse-409",
+            params={"enabled": "true" if enabled else "false"}, timeout=10,
+        )
+        r.raise_for_status()
+
+    def api_set_hide_from_list(self, enabled: bool) -> None:
+        if not self.api_base:
+            raise RuntimeError("需要 api_base 才能切换列表隐藏开关")
+        r = httpx.post(
+            f"{self.api_base}/sim/hide-from-list",
+            params={"enabled": "true" if enabled else "false"}, timeout=10,
+        )
+        r.raise_for_status()
+
+    def api_get_job(self, name: str, namespace: str) -> httpx.Response:
+        return httpx.get(
+            f"{self.api_base}/apis/batch/v1/namespaces/{namespace}/jobs/{name}",
+            timeout=10,
+        )
 
     # ------------------------------------------------------------- lifecycle
     def restart_controller(self) -> None:
@@ -580,6 +620,173 @@ def scenario_multi_day_quota_truncation(stack: Stack, rep: Reporter) -> None:
     rep.check("每轮调用数均不超过额度 3", all(r["calls_used"] <= 3 for r in rounds))
 
 
+def _job_manifest(name: str, namespace: str, slot_uid: str) -> dict[str, Any]:
+    return {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {"drill/slot-uid": slot_uid},
+        },
+        "spec": {"template": {"spec": {"restartPolicy": "Never", "containers": [
+            {"name": "inspector", "image": "bitnami/kubectl:1.31"}]}}},
+    }
+
+
+def scenario_cross_namespace_and_name_conflict(stack: Stack, rep: Reporter) -> None:
+    rep.section("S7 跨命名空间同名不冲突 + 本命名空间占名报冲突、其余点续跑")
+    cfg = stack.configure(CANONICAL_CONFIG)
+    u1, u2 = cfg["slots"][0]["slot_uid"], cfg["slots"][1]["slot_uid"]
+    name1, name2 = cfg["slots"][0]["job_name"], cfg["slots"][1]["job_name"]
+    stack.advance("2026-11-01T07:30:00Z")
+
+    # 1) 另一个命名空间里预置同名 Job（名称、slot-uid 都与本命名空间将要建的相同）
+    seeded = stack.api_seed_job(_job_manifest(name1, "other-namespace", u1))
+    rep.check("跨命名空间预置同名 Job 成功（模拟 API 命名空间内判重）",
+              seeded["metadata"]["namespace"] == "other-namespace"
+              and seeded["metadata"]["name"] == name1)
+
+    # 2) 本命名空间预置：别的计划点（foreign-uid）占用了第一个点的 Job 名
+    stack.api_seed_job(_job_manifest(name1, "inspection", "foreign-uid"))
+
+    r1 = stack.run_round(4, note="S7 归属判定轮 quota=4")
+    slots = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("第一个点名字被别的计划点占用 -> conflict_name_taken（不误记建成）",
+              slots[u1]["status"] == "conflict_name_taken"
+              and slots[u1]["last_result"] == "conflict_name_taken",
+              f"status={slots[u1]['status']} result={slots[u1]['last_result']}")
+    rep.check("冲突点展示占用者实际 Job 名",
+              slots[u1]["job_name_actual"] == name1,
+              f"actual={slots[u1]['job_name_actual']}")
+    rep.check("第二个点照剩余额度正常补跑建成",
+              slots[u2]["status"] == "created"
+              and slots[u2]["job_name_actual"] == name2,
+              f"u2={slots[u2]['status']}")
+    kinds = [(c["slot_uid"], c["kind"], c["result"]) for c in r1["calls"]]
+    rep.check("本轮 4 次调用：点1 查询空+POST 409，点2 查询空+POST 201",
+              r1["round"]["calls_used"] == 4
+              and (u1, "create", "already_exists") in kinds
+              and (u2, "create", "ok") in kinds,
+              f"kinds={kinds}")
+
+    jobs = stack.api_jobs()
+    in_ns = {j["metadata"]["name"]: j["metadata"]["labels"]["drill/slot-uid"]
+             for j in jobs if j["metadata"]["namespace"] == "inspection"}
+    other = [j for j in jobs if j["metadata"]["namespace"] == "other-namespace"]
+    rep.check("本命名空间内 foreign-uid 占名 Job 保留、第二个点 Job 建成",
+              in_ns.get(name1) == "foreign-uid" and in_ns.get(name2) == u2,
+              f"inspection={in_ns}")
+    rep.check("另一命名空间的同名 Job 独立保留",
+              len(other) == 1 and other[0]["metadata"]["name"] == name1
+              and other[0]["metadata"]["labels"]["drill/slot-uid"] == u1)
+
+    # 3) 冲突点为终态：后续轮次不再处理、不再发创建请求
+    r2 = stack.run_round(5, note="S7 幂等复检")
+    u1_calls = [c for c in r2["calls"] if c["slot_uid"] == u1]
+    rep.check("冲突终态点后续 0 调用、绝不重建",
+              r2["round"]["calls_used"] == 0 and u1_calls == [])
+    creates_u1 = [c for c in stack.get("/api/calls?slot_uid=" + u1)["items"]
+                  if c["kind"] == "create"]
+    rep.check("冲突点全程只有 1 次 POST（那次 409）",
+              len(creates_u1) == 1 and creates_u1[0]["http_status"] == 409,
+              f"creates={[(c['round_id'], c['http_status']) for c in creates_u1]}")
+
+
+def scenario_sparse_409_verification_and_quota_exhaustion(stack: Stack, rep: Reporter) -> None:
+    rep.section("S8 稀疏409->待核查->只查证不创建（计额度/过时限可核实）+ 409耗尽额度当轮定案")
+    cfg = stack.configure(CANONICAL_CONFIG)
+    u1, u2 = cfg["slots"][0]["slot_uid"], cfg["slots"][1]["slot_uid"]
+    name1 = cfg["slots"][0]["job_name"]
+    stack.advance("2026-11-01T07:30:00Z")
+
+    # 本命名空间内别的计划点占用名字，并让 API 的 409 只回标准 K8s Status（无 details）
+    stack.api_seed_job(_job_manifest(name1, "inspection", "foreign-uid"))
+    stack.api_set_sparse_409(True)
+
+    r1 = stack.run_round(2, note="S8 稀疏409轮 quota=2")
+    slots = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("证据不足的 409 不记建成，转 verification_pending（待核查）",
+              slots[u1]["status"] == "verification_pending"
+              and slots[u1]["last_result"] == "already_exists_unverified",
+              f"status={slots[u1]['status']}")
+    rep.check("待核查轮额度恰好用完（查询+POST 各 1）",
+              r1["round"]["calls_used"] == 2 and r1["round"]["status"] == "quota_exhausted")
+
+    # 下轮只查证、绝不 POST；查证调用计入额度（同轮第二个点的正常补跑不影响本断言）
+    r2 = stack.run_round(5, note="S8 只查证轮")
+    u1_calls = [c for c in r2["calls"] if c["slot_uid"] == u1]
+    rep.check("查证轮该点只有 GET 查询、没有任何创建请求",
+              all(c["kind"] == "query" for c in u1_calls)
+              and {c["op"] for c in u1_calls} == {"verify_slot_job", "verify_job_by_name"},
+              f"ops={[(c['kind'], c['op']) for c in u1_calls]}")
+    slots = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("查证确认名字被别的计划点占用 -> conflict_name_taken",
+              slots[u1]["status"] == "conflict_name_taken"
+              and slots[u1]["last_result"] == "verified_conflict_name_taken")
+    all_creates = [c for c in stack.get("/api/calls?slot_uid=" + u1)["items"]
+                   if c["kind"] == "create"]
+    rep.check("待核查点全程仅 1 次 POST（稀疏409 那次），查证阶段零创建",
+              len(all_creates) == 1 and all_creates[0]["http_status"] == 409)
+
+    # 重置演练，验证“过了补跑时限仍能核实已发生的冲突”
+    stack.api_set_sparse_409(False)
+    cfg2 = dict(CANONICAL_CONFIG)
+    cfg2["catchup_deadline"] = "2026-11-01T08:00:00Z"
+    stack.configure(cfg2)
+    stack.advance("2026-11-01T07:30:00Z")
+    stack.api_seed_job(_job_manifest(name1, "inspection", "foreign-uid"))
+    stack.api_set_sparse_409(True)
+    r3 = stack.run_round(2, note="S8 截止前拿到稀疏409")
+    slots = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("截止前：第一个点待核查、第二个点未开始",
+              slots[u1]["status"] == "verification_pending"
+              and slots[u2]["status"] == "scheduled")
+
+    # 推进到补跑时限之后
+    stack.advance("2026-11-01T13:00:00Z")
+    r4 = stack.run_round(5, note="S8 过时限后的查证轮")
+    slots = {s["slot_uid"]: s for s in stack.slots()}
+    rep.check("过了补跑时限，待核查点不过期且仍被核实为冲突",
+              slots[u1]["status"] == "conflict_name_taken",
+              f"status={slots[u1]['status']}")
+    verify_ops = [(c["kind"], c["op"]) for c in r4["calls"] if c["slot_uid"] == u1]
+    rep.check("过时限后的核实全部是查证 GET、无创建",
+              verify_ops and all(k == "query" for k, _ in verify_ops),
+              f"ops={verify_ops}")
+
+    # 重置演练，验证“409 恰好耗尽额度但证据充分 -> 当轮定案”
+    stack.api_set_sparse_409(False)
+    cfg3 = stack.configure(CANONICAL_CONFIG)
+    u1b = cfg3["slots"][0]["slot_uid"]
+    name1b = cfg3["slots"][0]["job_name"]
+    stack.advance("2026-11-01T07:30:00Z")
+    # 预置本 slot 自己的 Job，并打开“列表暂时为空”竞态开关：
+    # label 查询返回空 -> 创建 POST 撞 409（409 带充分归属证据）
+    stack.api_seed_job(_job_manifest(name1b, "inspection", u1b))
+    stack.api_set_hide_from_list(True)
+    r5 = stack.run_round(2, note="S8 证据充分409耗尽额度")
+    stack.api_set_hide_from_list(False)
+    slots = {s["slot_uid"]: s for s in stack.slots()}
+    u1b_calls = [c for c in r5["calls"] if c["slot_uid"] == u1b]
+    rep.check("409 自带充分凭据且耗尽额度：当轮定案 created，无需额外查证调用",
+              slots[u1b]["status"] == "created"
+              and slots[u1b]["last_result"] == "created_via_409"
+              and r5["round"]["calls_used"] == 2
+              and r5["round"]["status"] == "quota_exhausted",
+              f"status={slots[u1b]['status']} used={r5['round']['calls_used']} "
+              f"round_status={r5['round']['status']}")
+    rep.check("当轮定案只花 查询+POST 两次调用，没有额外查证 GET",
+              [(c["kind"], c["result"]) for c in u1b_calls] ==
+              [("query", "ok_empty"), ("create", "already_exists")],
+              f"u1b_calls={[(c['kind'], c['result']) for c in u1b_calls]}")
+    r6 = stack.run_round(5, note="S8 定案后复检")
+    rep.check("定案点下轮 0 调用",
+              all(c["slot_uid"] != u1b for c in r6["calls"]))
+    stack.api_set_sparse_409(False)
+    stack.api_set_hide_from_list(False)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="CronJob 补跑演练端到端自测")
     parser.add_argument("--base-url", default=None, help="已运行控制器地址（远程模式）")
@@ -630,6 +837,8 @@ def main() -> int:
         scenario_disconnect_restart_catchup(stack, rep)
         scenario_receipt_lost_restart_reconcile(stack, rep)
         scenario_multi_day_quota_truncation(stack, rep)
+        scenario_cross_namespace_and_name_conflict(stack, rep)
+        scenario_sparse_409_verification_and_quota_exhaustion(stack, rep)
     except Exception as exc:  # noqa: BLE001
         rep.check("脚本异常中断", False, repr(exc))
         import traceback

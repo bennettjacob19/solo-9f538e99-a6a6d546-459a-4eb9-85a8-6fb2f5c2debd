@@ -1,7 +1,12 @@
 """控制器访问“模拟 Kubernetes API Server”的 HTTP 客户端。
 
 调用语义与真实 K8s 客户端一致：先按幂等键（标签 ``drill/slot-uid``）查询，
-不存在再创建；创建返回 409 视为已存在。
+不存在再创建；创建返回 409 时**不能直接当成自己的 Job 建成**，要先看
+409 里的占用者归属（namespace/name/slot-uid），凭据不足则转待核查、
+下轮只查证不再 POST。
+
+判重作用域是单个命名空间：不同命名空间允许同名 Job、同一 slot-uid
+也允许在不同命名空间各有一个 Job。
 
 故障注入（演练专用，由 /api/fault 控制，一次性触发）：
 
@@ -49,11 +54,32 @@ class ReceiptLostAfterCommit(K8sClientError):
 
 
 class AlreadyExists(K8sClientError):
+    """创建收到 409。
+
+    占用者信息全部来自 409 响应体（可能缺失）：
+
+    * ``existing_name``：占用该名字的 Job 实际名称；
+    * ``existing_slot_uid``：占用 Job 的 ``drill/slot-uid``；
+    * ``existing_namespace``：占用 Job 所在命名空间；
+    * ``has_evidence``：响应里是否带了足够做归属判断的 details。
+    """
+
     code = "already_exists"
 
-    def __init__(self, name: str):
-        super().__init__(f"Job {name} already exists", http_status=409)
+    def __init__(self, name: str, *, existing_name: str | None = None,
+                 existing_slot_uid: str | None = None,
+                 existing_namespace: str | None = None,
+                 has_evidence: bool = False):
+        super().__init__(
+            f"Job {name} already exists"
+            + (f" (existing slot={existing_slot_uid})" if existing_slot_uid else ""),
+            http_status=409,
+        )
         self.name = name
+        self.existing_name = existing_name
+        self.existing_slot_uid = existing_slot_uid
+        self.existing_namespace = existing_namespace
+        self.has_evidence = has_evidence
 
 
 def build_job_manifest(slot: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
@@ -143,7 +169,7 @@ class DrillK8sClient:
         return f"/apis/batch/v1/namespaces/{namespace}/jobs"
 
     def find_slot_job(self, slot: dict[str, Any], namespace: str) -> dict[str, Any] | None:
-        """按幂等标签查询计划点对应的 Job；不存在返回 None。"""
+        """按幂等标签在**本命名空间内**查询计划点对应的 Job；不存在返回 None。"""
         selector = f"drill/slot-uid={slot['slot_uid']}"
         resp = self._http.get(
             self._jobs_path(namespace), params={"labelSelector": selector}
@@ -162,8 +188,20 @@ class DrillK8sClient:
         items = data.get("items", []) or []
         if not items:
             return None
-        # 理论上 slot-uid 唯一；若出现多条取第一条并在详情中可见
+        # 理论上 (namespace, slot-uid) 唯一；若出现多条取第一条并在详情中可见
         return items[0]
+
+    def get_job_by_name(self, name: str, namespace: str) -> dict[str, Any] | None:
+        """按名字在本命名空间查证 409 的占用者；404 视为名字当前不存在（返回 None）。"""
+        resp = self._http.get(f"{self._jobs_path(namespace)}/{name}")
+        if resp.status_code == 404:
+            return None
+        if resp.status_code >= 400:
+            raise K8sClientError(
+                f"按名查证 Job 失败 {resp.status_code}: {resp.text[:200]}",
+                http_status=resp.status_code,
+            )
+        return resp.json()
 
     def create_job(self, slot: dict[str, Any], namespace: str,
                    manifest: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -184,12 +222,25 @@ class DrillK8sClient:
             raise K8sClientError(f"连接 API Server 失败: {exc!r}") from exc
 
         if resp.status_code == 409:
+            existing_name = existing_slot_uid = existing_ns = None
+            has_evidence = False
             try:
                 body = resp.json()
-                msg = body.get("message", resp.text[:200])
+                details = body.get("details") or {}
+                existing_name = details.get("name")
+                existing_slot_uid = details.get("existing_slot_uid")
+                existing_ns = details.get("namespace")
+                # 只有响应同时给出占用者 slot-uid 与命名空间，才算凭据充分
+                has_evidence = bool(existing_slot_uid and existing_ns)
             except Exception:  # noqa: BLE001
-                msg = resp.text[:200]
-            raise AlreadyExists(slot["job_name"]) from None
+                pass
+            raise AlreadyExists(
+                slot["job_name"],
+                existing_name=existing_name,
+                existing_slot_uid=existing_slot_uid,
+                existing_namespace=existing_ns,
+                has_evidence=has_evidence,
+            ) from None
 
         if resp.status_code >= 400:
             raise K8sClientError(

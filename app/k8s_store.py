@@ -3,6 +3,14 @@
 与控制器数据库是**两个独立的 SQLite 文件**，对应两个容器/进程：
 控制器重启不会清空这里已经“建成”的 Job —— 这正是丢回执场景下
 控制器重启后能通过查询对账、避免重复创建的基础。
+
+判重语义（与真实 K8s 一致，作用域是**单个命名空间**）：
+
+* ``(namespace, name)`` 唯一：不同命名空间可以有同名 Job；
+* ``(namespace, slot_uid)`` 唯一：同一计划点在同一命名空间最多一个 Job；
+* 旧版卷里的表是全局 ``name`` 主键 / 全局 ``slot_uid`` 唯一，
+  启动时自动迁移为命名空间内唯一，原有 Job 数据原样保留并仍按
+  其原命名空间可查（见 :meth:`K8sStore._migrate_legacy_schema`）。
 """
 
 from __future__ import annotations
@@ -20,10 +28,23 @@ def now_real_iso() -> str:
 
 
 class JobAlreadyExists(Exception):
-    def __init__(self, name: str, slot_uid: str):
-        super().__init__(f"Job {name} already exists (slot={slot_uid})")
+    """409 冲突：携带占用者信息，供控制器判断 Job 归属。
+
+    ``conflict_kind`` 区分两种占用：
+
+    * ``name``：本命名空间内该 **name** 已被另一个 slot_uid 占用；
+    * ``slot_uid``：本命名空间内该 **slot_uid** 已有 Job（name 可能不同）。
+    """
+
+    def __init__(self, name: str, slot_uid: str, namespace: str = "default",
+                 conflict_kind: str = "name"):
+        super().__init__(
+            f"Job {name} already exists in namespace {namespace} (slot={slot_uid})"
+        )
         self.name = name
         self.slot_uid = slot_uid
+        self.namespace = namespace
+        self.conflict_kind = conflict_kind
 
 
 class K8sStore:
@@ -42,14 +63,18 @@ class K8sStore:
 
     def init_schema(self) -> None:
         with self._lock:
+            self._migrate_legacy_schema()
             self._conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS k8s_jobs (
-                    name TEXT PRIMARY KEY,
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
                     namespace TEXT NOT NULL,
-                    slot_uid TEXT NOT NULL UNIQUE,
+                    slot_uid TEXT NOT NULL,
                     manifest TEXT NOT NULL,
-                    created_real TEXT NOT NULL
+                    created_real TEXT NOT NULL,
+                    UNIQUE(namespace, name),
+                    UNIQUE(namespace, slot_uid)
                 );
 
                 CREATE TABLE IF NOT EXISTS k8s_request_log (
@@ -62,6 +87,63 @@ class K8sStore:
                 );
                 """
             )
+
+    def _migrate_legacy_schema(self) -> None:
+        """把旧版（全局 name 主键 / 全局 slot_uid 唯一）的卷迁移到命名空间内唯一。
+
+        旧表里的 Job 一行不丢：重建表后按原样写回，后续按其 ``namespace``
+        列查询仍然命中；新旧表结构差异仅在于唯一性作用域与一个代理主键。
+        """
+        row = self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='k8s_jobs'"
+        ).fetchone()
+        if row is None:
+            return
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(k8s_jobs)")}
+        # 新表带代理主键 id；旧表是 name PRIMARY KEY + 全局 slot_uid UNIQUE（无 id 列）
+        if "id" in cols:
+            return
+        legacy_rows = self._conn.execute(
+            "SELECT name, slot_uid, manifest, created_real FROM k8s_jobs"
+        ).fetchall()
+        self._conn.execute("DROP TABLE k8s_jobs")
+        self._conn.executescript(
+            """
+            CREATE TABLE k8s_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                namespace TEXT NOT NULL,
+                slot_uid TEXT NOT NULL,
+                manifest TEXT NOT NULL,
+                created_real TEXT NOT NULL,
+                UNIQUE(namespace, name),
+                UNIQUE(namespace, slot_uid)
+            );
+            """
+        )
+        for r in legacy_rows:
+            # 旧清单本身带 metadata.namespace；缺失时按 default 兜底
+            try:
+                manifest = json.loads(r["manifest"])
+                namespace = (manifest.get("metadata", {}) or {}).get("namespace", "default")
+            except (ValueError, TypeError):
+                namespace = "default"
+            self._conn.execute(
+                "INSERT INTO k8s_jobs(name, namespace, slot_uid, manifest, created_real) "
+                "VALUES (?,?,?,?,?)",
+                (r["name"], namespace, r["slot_uid"], r["manifest"], r["created_real"]),
+            )
+        if self._table_exists("k8s_request_log"):
+            self._conn.execute(
+                "INSERT INTO k8s_request_log(real_time, method, path, status, detail) "
+                "VALUES (datetime('now'), 'MIGRATE', '/k8s_jobs', 200, "
+                "'legacy global-unique schema migrated to namespace-scoped uniqueness')"
+            )
+
+    def _table_exists(self, name: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone() is not None
 
     # ---------------------------------------------------------------- jobs
     def insert_job(self, manifest: dict[str, Any]) -> dict[str, Any]:
@@ -83,25 +165,53 @@ class K8sStore:
                      now_real_iso()),
                 )
             except sqlite3.IntegrityError as exc:
+                # 判重作用域仅限本命名空间：先查同名，再查同 slot-uid
                 row = self._conn.execute(
-                    "SELECT name, slot_uid FROM k8s_jobs WHERE name=? OR slot_uid=?",
-                    (name, slot_uid),
+                    "SELECT name, namespace, slot_uid FROM k8s_jobs "
+                    "WHERE namespace=? AND name=?",
+                    (namespace, name),
                 ).fetchone()
                 if row:
-                    raise JobAlreadyExists(row["name"], row["slot_uid"]) from exc
-                raise JobAlreadyExists(name, slot_uid) from exc
-        return self.get_job(name)  # type: ignore[return-value]
+                    raise JobAlreadyExists(
+                        row["name"], row["slot_uid"], row["namespace"], conflict_kind="name"
+                    ) from exc
+                row = self._conn.execute(
+                    "SELECT name, namespace, slot_uid FROM k8s_jobs "
+                    "WHERE namespace=? AND slot_uid=?",
+                    (namespace, slot_uid),
+                ).fetchone()
+                if row:
+                    raise JobAlreadyExists(
+                        row["name"], row["slot_uid"], row["namespace"], conflict_kind="slot_uid"
+                    ) from exc
+                raise JobAlreadyExists(name, slot_uid, namespace) from exc
+        return self.get_job(name, namespace)  # type: ignore[return-value]
 
-    def get_job(self, name: str) -> dict[str, Any] | None:
+    def get_job(self, name: str, namespace: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            row = self._conn.execute("SELECT * FROM k8s_jobs WHERE name=?", (name,)).fetchone()
+            if namespace is None:
+                # 兼容旧调用方；新代码应显式传 namespace
+                row = self._conn.execute(
+                    "SELECT * FROM k8s_jobs WHERE name=? ORDER BY id LIMIT 1", (name,)
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM k8s_jobs WHERE namespace=? AND name=?",
+                    (namespace, name),
+                ).fetchone()
         return self._row_to_job(row) if row else None
 
-    def find_by_slot(self, slot_uid: str) -> dict[str, Any] | None:
+    def find_by_slot(self, slot_uid: str, namespace: str | None = None) -> dict[str, Any] | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM k8s_jobs WHERE slot_uid=?", (slot_uid,)
-            ).fetchone()
+            if namespace is None:
+                row = self._conn.execute(
+                    "SELECT * FROM k8s_jobs WHERE slot_uid=? ORDER BY id LIMIT 1", (slot_uid,)
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT * FROM k8s_jobs WHERE namespace=? AND slot_uid=?",
+                    (namespace, slot_uid),
+                ).fetchone()
         return self._row_to_job(row) if row else None
 
     def list_jobs(self, namespace: str | None = None,
